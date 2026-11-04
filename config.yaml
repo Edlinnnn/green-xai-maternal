@@ -1,0 +1,161 @@
+# =====================================================================
+# Green XAI for Maternal Risk — journal extension (Tasks A, B, C)
+# Every script reads this file. Edit values here, never in the code.
+# =====================================================================
+
+seed: 42
+data_dir: data            # raw/, external/, processed/ live under here
+results_dir: results
+figures_dir: figures
+models_dir: models
+tables_dir: tables
+
+# ---------------------------------------------------------------------
+# Primary dataset: UCI Maternal Health Risk (id 863)
+# ---------------------------------------------------------------------
+uci:
+  raw_file: raw/maternal_health_risk.csv
+  features: [Age, SystolicBP, DiastolicBP, BS, BodyTemp, HeartRate]
+  target: RiskLevel
+  label_map: {"low risk": 0, "mid risk": 1, "high risk": 2}
+  # What to do with feature-identical rows that carry DIFFERENT labels
+  conflicting_duplicates: drop_all      # drop_all | keep_majority
+  # Physiologically implausible values (dataset is known to contain HeartRate=7)
+  plausible_ranges:
+    Age: [10, 70]
+    SystolicBP: [60, 220]
+    DiastolicBP: [30, 140]
+    BS: [2, 30]            # mmol/L
+    BodyTemp: [95, 108]    # NOTE: the UCI file stores body temperature in degF, not degC
+    HeartRate: [40, 200]
+  implausible_policy: drop               # drop | clip
+
+# Analysis variants:
+#   dedup = primary analysis (duplicates removed, leakage-free)
+#   full  = all 1,014 rows as in the conference paper (for the comparison table only)
+variants: [dedup, full]
+
+# ---------------------------------------------------------------------
+# Task A: high-risk triage
+# ---------------------------------------------------------------------
+tasks:
+  multiclass:                 # Low / Mid / High (comparability with conference paper)
+    tuning_metric: f1_macro
+  binary:                     # High vs Not-High (primary clinical framing)
+    tuning_metric: average_precision
+    target_sensitivity: 0.95  # operating threshold chosen on inner folds to reach this High-risk recall
+
+cv:
+  outer_folds: 5
+  outer_repeats: 5            # 5x5 = 25 outer evaluations per model
+  inner_folds: 3
+  optuna_trials: 30
+  trials_override: {ebm: 10, cat: 15, mlp: 15, svm: 20}   # slow learners get a smaller search budget
+  holdout_size: 0.20          # single stratified split used for XAI / plots
+
+resampling: smote             # smote | none | class_weight  (applied INSIDE each training fold only)
+
+models: [lr, svm, dt, rf, xgb, lgbm, cat, ebm, mlp]
+variant_models:               # the 'full' (with duplicates) variant only needs the conference-paper models
+  full: [lr, dt, rf, xgb]
+selected_model: auto          # auto = best mean CV score on the binary task; or a key from 'models'
+
+# ---------------------------------------------------------------------
+# Green AI measurement
+# ---------------------------------------------------------------------
+energy:
+  backend: codecarbon         # codecarbon | time  (time = CPU-seconds x TDP fallback)
+  country_iso_code: IND
+  min_measure_seconds: 2.0    # repeat a fit/predict until at least this long, then divide (amortisation)
+  max_repeats: 200
+  measurement_runs: 30        # independent repeats for the emissions distribution (script 04)
+  fallback_cpu_tdp_watts: 45  # used only by backend=time
+  inference_batch: 1000       # report inference cost per 1,000 screenings
+  # Grid carbon intensity scenarios in gCO2e/kWh.
+  # 'india_paper' is the value used in the conference paper. VERIFY every other value
+  # against a citable source (e.g. Ember / IEA, same year) before quoting it in the paper.
+  grid_intensity:
+    india_paper: 820
+    india_ember: 713
+    world_avg: 480
+    eu_avg: 250
+    france: 56
+  primary_grid: india_paper
+  deployment_screenings_per_year: 1000000   # lifecycle-EEI scenario
+
+# ---------------------------------------------------------------------
+# Task B: hypertensive-glycemic phenotyping (interpretation ONLY — never used as labels)
+# ---------------------------------------------------------------------
+phenotypes:
+  glycemic_features: [BS]
+  hypertensive_features: [SystolicBP, DiastolicBP]
+  dominance_threshold: 0.60   # share of (glyc+hyp) positive SHAP needed to call a phenotype dominant
+  min_vital_share: 0.50       # if glyc+hyp < 50% of all positive SHAP -> "other-driven"
+  kmeans_k_range: [2, 6]
+  clinical_flags:             # thresholds for interpretation cross-tabs; cite your guideline in the paper
+    hypertension_sbp: 140
+    hypertension_dbp: 90
+    hyperglycemia_bs_mmol: 7.8
+
+# ---------------------------------------------------------------------
+# Fairness (Fairlearn)
+# ---------------------------------------------------------------------
+fairness:
+  age_bins: [0, 19.999, 34.999, 200]
+  age_labels: ["<20", "20-34", ">=35"]
+  bootstrap: 1000
+
+# ---------------------------------------------------------------------
+# Robustness: Gaussian sensor noise (SD in native units) x multipliers
+# ---------------------------------------------------------------------
+robustness:
+  noise_sd: {SystolicBP: 5, DiastolicBP: 5, BS: 0.5, BodyTemp: 0.4, HeartRate: 3, Age: 0}
+  multipliers: [0, 0.5, 1, 1.5, 2, 3]
+  repeats: 50
+
+# ---------------------------------------------------------------------
+# Task C: external / disease-specific datasets.
+# Run `python scripts/10_external.py --inspect` after downloading, then fix the
+# column names below to match exactly what --inspect prints.
+# A feature mapped to null is simply not used.
+# ---------------------------------------------------------------------
+external:
+  # C0: external validation of the Task A high-risk model (Mendeley, Chayan 2024, doi 10.17632/8k9pvpmykk.1)
+  # Build the CSV first with:  python scripts/prepare_mendeley.py   (English headers, BP split, names removed)
+  highrisk_ext:
+    file: external/maternal_highrisk_mendeley.csv
+    sheet: null
+    columns: {Age: Age, SystolicBP: SystolicBP, DiastolicBP: DiastolicBP, BS: null, BodyTemp: null, HeartRate: null}
+    outcome: HighRisk               # "Yes"/"No" = high-risk pregnancy (last register column)
+    positive_values: ["yes"]
+    bs_unit: auto
+
+  # C1: pre-eclampsia (Cambridge Baby Growth Study; Apollo repository, handle 1810/288081)
+  # This file has MEAN ARTERIAL PRESSURE (MAP), not separate SBP/DBP. The first reading is at ~10-18 weeks,
+  # i.e. before pre-eclampsia can be diagnosed (>=20 weeks), so it is a fair early predictor.
+  preeclampsia:
+    file: external/cbgs_menarche_bp.xlsx
+    sheet: wide analysis
+    columns:
+      Age: "Mother's age at birth of baby"
+      MAP: "First mean arterial blood pressure"
+      BS: "fasting glucose (mmol/L)"           # ~28 weeks; 127 missing -> median-imputed inside each fold
+    extra_features: ["Maternal pre-pregnancy BMI", "Parity"]
+    outcome: preeclampsia
+    positive_values: ["yes"]
+    bs_unit: mmol
+    # NOT used on purpose: later MAP readings (may be after diagnosis) and the
+    # gestational-hypertension columns (defined from the same BP readings).
+
+  # C2: gestational diabetes (Dryad, Liang et al. 2024, doi 10.5061/dryad.rv15dv4g6)
+  gdm:
+    file: external/dryad_gdm.csv
+    sheet: null
+    columns: {SystolicBP: "SBP(mmHg)", DiastolicBP: "DBP(mmHg)", HbA1c: "HbA1c(%)"}
+    extra_features: ["TG (mmol/L)", "TC(mmol/L)", "HDL-c(mmol/L)", "LDL-c(mmol/L)"]
+    outcome: Group                  # 1 = GDM, 0 = control
+    positive_values: [1, "1"]
+    bs_unit: auto
+    # OGTT columns DEFINE the GDM diagnosis -> excluded from the main model, used only in the "leaky" contrast.
+    diagnostic_features: ["FPG(mmol/L)", "1hPG(mmol/L)", "2hPG(mmol/L)"]
+    external_models: [lr, rf, xgb, ebm]

@@ -1,0 +1,27 @@
+# Tested with Python 3.11 and exactly these versions (October 2026).
+# For a fully reproducible paper, keep these pins and report them in the Methods section.
+numpy==2.4.6
+pandas==3.0.6
+scipy>=1.13
+scikit-learn==1.9.1
+imbalanced-learn==0.14.2
+xgboost==3.2.0
+lightgbm==4.7.0
+catboost==1.2.10
+interpret-core==0.7.8    # Explainable Boosting Machine
+shap==0.51.0
+lime==0.2.0.1
+dice-ml==0.12
+fairlearn==0.15.0
+codecarbon==3.3.1
+optuna==5.0.0
+scikit-posthocs==0.17.1
+statsmodels==0.15.0
+matplotlib>=3.9
+seaborn>=0.13
+openpyxl>=3.1
+pyyaml>=6.0
+joblib>=1.4
+tabulate>=0.9
+ucimlrepo>=0.0.7
+plotly>=5.20
