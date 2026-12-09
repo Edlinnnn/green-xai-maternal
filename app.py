@@ -7,6 +7,7 @@
 #   results/*.csv                  nested-CV and Green AI results shown in the app
 # Run:   streamlit run app.py
 # Needs: pip install plotly   (all other packages are already in requirements.txt)
+# Pregnancy & labs tab: pypdf reads text-based PDF reports; Tesseract OCR is optional (photos, scans).
 # Synthetic test:  PowerShell  $env:GXAI_CONFIG="config_demo.yaml"; streamlit run app.py
 # =====================================================================
 import html
@@ -25,7 +26,11 @@ import streamlit as st
 from gxai.config import ROOT, load_config
 from gxai.data import load_processed, xy
 from gxai.explain import lime_weights, shap_values
+from gxai.context import PREGNANCY_OPTIONS, SEX_OPTIONS, PatientContext
+from gxai.context import check as context_check
+from gxai.labs import ANALYTES, NAME_TO_KEY, ORDER, SOURCES, evaluate_all, preeclampsia_check
 from gxai.models import MODEL_NAMES, TREE_MODELS
+from gxai.report_extract import extract_text, ocr_available, parse_text
 
 warnings.filterwarnings("ignore")
 st.set_page_config(page_title="Maternal High-Risk Triage", page_icon="🩺", layout="wide",
@@ -53,6 +58,21 @@ PRESETS = {
     "BP + glucose": {"Age": 45, "SystolicBP": 145, "DiastolicBP": 95, "BS": 15.0, "BodyTemp": 98.0, "HeartRate": 78},
     "Young, with fever": {"Age": 17, "SystolicBP": 90, "DiastolicBP": 60, "BS": 7.5, "BodyTemp": 102.0, "HeartRate": 88},
 }
+LAB_COLS = ["Test", "Value", "Unit", "From report", "Note"]
+ALL_UNITS = sorted({u for a in ANALYTES.values() for u in a.units})
+SAMPLE_REPORT = """SAMPLE DIAGNOSTICS LAB      (synthetic example report)
+Haemoglobin (Photometry)          10.2   g/dL      12.0 - 15.0
+Mean Corpuscular Haemoglobin      27.1   pg        27 - 32
+Platelet Count                    1.32   Lakhs/cumm 1.5 - 4.5
+Serum Ferritin                    11.4   ng/mL     13 - 150
+Folic Acid                        6.2    ng/mL     > 5.4
+Vitamin B12                       245    pg/mL     211 - 911
+TSH (Ultrasensitive)              2.10   uIU/mL    0.27 - 4.20
+Glycated Haemoglobin (HbA1c)      5.6    %
+Beta HCG                          48,210 mIU/mL
+URINE ROUTINE
+Albumin : Trace
+"""
 PHENO_TEXT = {
     "Glycemic-driven": ("🍬", "The flag comes mainly from blood glucose. Consider glucose follow-up (e.g. screening for gestational diabetes)."),
     "Hypertensive-driven": ("🫀", "The flag comes mainly from blood pressure. Consider BP follow-up (e.g. assessment for hypertensive disorders)."),
@@ -306,13 +326,19 @@ def bar_explain(values, vals, feats, title):
     return fig
 
 
-def report_html(vals, model, p, thr, flag, p3, rs, ph, cfs):
+def report_html(vals, model, p, thr, flag, p3, rs, ph, cfs, ctx=None, lab_flags=None):
     rows = "".join(f"<tr><td>{FIELDS[f][5]}</td><td>{fmt(f, v)}</td><td>{ref_status(f, v)[0]}</td></tr>" for f, v in vals.items())
     rr = "".join(f"<li>{'▲' if up else '▼'} {t}</li>" for up, t in rs)
     cf = "".join("<li>" + ", ".join(f"{FIELDS[f][5]} {fmt(f, vals[f])} → {fmt(f, v)}" for f, v in c.items()
                                     if abs(v - vals[f]) > 1e-6) + f" (risk {q:.0%})</li>" for c, q in cfs) or "<li>Not generated</li>"
     lv = " · ".join(f"{LABELS3[i]} {q:.0%}" for i, q in enumerate(p3)) if p3 else "n/a"
     col = RED if flag else GREEN
+    cx = (f"<p><b>Patient context:</b> {ctx.sex} · {ctx.pregnancy}"
+          + (f" · {ctx.ga_weeks:.0f} weeks (trimester {ctx.trimester})" if ctx.trimester else "") + "</p>") if ctx else ""
+    lab = ("<h3>Verified lab values (pregnancy thresholds; not model inputs)</h3><table><tr><th>Test</th><th>Value</th>"
+           "<th>Result</th><th>Explanation</th></tr>"
+           + "".join(f"<tr><td>{f.name}</td><td>{f.shown_value} {f.unit}</td><td>{f.label}</td><td>{f.message}</td></tr>"
+                     for f in lab_flags) + "</table>") if lab_flags else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Triage summary</title>
 <style>body{{font-family:Segoe UI,Arial,sans-serif;max-width:760px;margin:28px auto;color:#1F2937}}
 h1{{font-size:22px;margin:0}} .v{{background:{col};color:#fff;border-radius:10px;padding:12px 16px;font-size:20px;font-weight:700;margin:14px 0}}
@@ -320,11 +346,11 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #E5E7EB;pad
 .m{{color:#6B7280;font-size:13px}}</style></head><body>
 <h1>Maternal high-risk triage summary</h1><div class="m">{datetime.now():%d %b %Y, %H:%M} · model: {MODEL_NAMES.get(model, model)} · decision support only</div>
 <div class="v">{'HIGH RISK: refer' if flag else 'Not high risk'} — probability {p:.0%} (threshold {thr:.0%})</div>
-<p><b>Risk level (3-class model):</b> {lv}</p>
+{cx}<p><b>Risk level (3-class model):</b> {lv}</p>
 <h3>Vital signs</h3><table><tr><th>Measure</th><th>Value</th><th>Reference flag</th></tr>{rows}</table>
 <h3>Main reasons</h3><ul>{rr}</ul>
 <p><b>Risk pattern:</b> {ph}</p>
-<h3>Changes that would bring the risk below the threshold</h3><ul>{cf}</ul>
+<h3>Changes that would bring the risk below the threshold</h3><ul>{cf}</ul>{lab}
 <p class="m">Generated by the Green XAI prototype (Karunya Institute of Technology and Sciences). Not a diagnosis; final clinical judgement rests with a qualified practitioner.</p>
 </body></html>"""
 
@@ -332,6 +358,11 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #E5E7EB;pad
 # ---------------------------------------------------------------- session defaults
 for f, (_, lo, hi, step, dflt, _) in FIELDS.items():
     st.session_state.setdefault(f"v_{f}", dflt)
+
+
+st.session_state.setdefault("ctx_sex", "Female")
+st.session_state.setdefault("ctx_preg", "Pregnant")
+st.session_state.setdefault("ctx_ga", 0.0)
 
 
 def apply_preset():
@@ -345,6 +376,19 @@ def apply_preset():
 with st.sidebar:
     st.markdown("### 🩺 Green XAI")
     st.caption("Maternal high-risk triage · trained on de-duplicated UCI data")
+    st.markdown("**Patient context**")
+    st.radio("Sex", SEX_OPTIONS, key="ctx_sex", horizontal=True)
+    st.radio("Pregnancy status", PREGNANCY_OPTIONS, key="ctx_preg", horizontal=True)
+    st.number_input("Gestational age (weeks; 0 = not known)", min_value=0.0, max_value=45.0, step=1.0, format="%.0f",
+                    key="ctx_ga", disabled=st.session_state["ctx_preg"] != "Pregnant")
+    CTX = PatientContext(st.session_state["ctx_sex"], st.session_state["ctx_preg"],
+                         st.session_state["ctx_ga"] or None)
+    GATE = context_check(CTX, st.session_state.get("lab_hcg"))
+    if CTX.trimester:
+        st.caption(f"Trimester {CTX.trimester}")
+    if not GATE.can_score:
+        st.warning(GATE.title, icon="⛔" if GATE.status == "blocked" else "⚠️")
+    st.divider()
     default = AVAILABLE.index(SELECTED) if SELECTED in AVAILABLE else 0
     MODEL = st.selectbox("Model", AVAILABLE, index=default,
                          format_func=lambda m: MODEL_NAMES.get(m, m) + ("  ★ selected" if m == SELECTED else ""))
@@ -378,7 +422,7 @@ st.markdown("<div class='hero'><div><h1>Maternal High-Risk Triage</h1><p>Explain
             "<div class='stats'>" + "".join(f"<div class='stat'><b>{a}</b><span>{b}</span></div>" for a, b in stats) + "</div></div>",
             unsafe_allow_html=True)
 
-tabs = st.tabs(["🩺 Triage", "🔍 Why this result?", "🎛️ What-if", "🌱 Models & Green AI", "📋 Batch screening", "ℹ️ About"])
+tabs = st.tabs(["🩺 Triage", "🧪 Pregnancy & labs", "🔍 Why this result?", "🎛️ What-if", "🌱 Models & Green AI", "📋 Batch screening", "ℹ️ About"])
 
 # ================================================================ TAB 1: triage
 with tabs[0]:
@@ -406,128 +450,270 @@ with tabs[0]:
     ph_name, g_share, h_share = phenotype(sv, feats)
 
     with right:
-        col = RED if flag else GREEN
-        verdict = "HIGH RISK — refer" if flag else "Not high risk"
-        sub = ("Probability is above the triage threshold. Refer for clinical assessment." if flag else
-               "Probability is below the triage threshold. Continue routine antenatal care.")
-        st.markdown(f"<div class='verdict' style='background:{col}'><div class='big'>{'⚠️' if flag else '✅'} {verdict}</div>"
-                    f"<div class='sub'>{sub}</div></div>", unsafe_allow_html=True)
-        st.plotly_chart(gauge(p, thr, flag), config={"displayModeBar": False})
-        if p3:
-            k = int(np.argmax(p3))
-            st.markdown(f"**Risk level (3-class model):** {chip(LABELS3[k] + ' risk', k)} "
-                        + " · ".join(f"{LABELS3[i]} {q:.0%}" for i, q in enumerate(p3)), unsafe_allow_html=True)
-        with st.container(border=True):
-            st.markdown("**Main reasons**")
-            st.markdown("".join(f"<div class='reason'><span class='arrow' style='color:{RED if up else TEAL}'>{'▲' if up else '▼'}</span>"
-                                f"<span>{t}</span></div>" for up, t in rs), unsafe_allow_html=True)
-            if flag:
-                icon, _ = PHENO_TEXT[ph_name]
-                st.markdown(f"<span class='muted'>Risk pattern:</span> **{icon} {ph_name}** — see *Why this result?*", unsafe_allow_html=True)
-        out = [FIELDS[f][5] for f in feats if not (XTR[f].min() <= vals[f] <= XTR[f].max())]
-        if out:
-            st.warning("Outside the range seen in training: " + ", ".join(out) + ". Interpret with extra care.", icon="⚠️")
-        if flag and p < 0.5:
-            st.caption("Flagged although the probability is below 50%: the threshold is set low on purpose so that "
-                       "95% of high-risk women are caught. Missing one costs more than an extra referral.")
-        cfs_cached = st.session_state.get(f"cf|{MODEL}|{vt}", [])
-        st.download_button("⬇️ Download summary (HTML)", report_html(vals, MODEL, p, thr, flag, p3, rs,
-                           ph_name if flag else "not flagged", cfs_cached),
-                           file_name=f"triage_summary_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html")
+        if not GATE.can_score:
+            gcol = MUTED if GATE.status == "blocked" else AMBER
+            st.markdown(f"<div class='verdict' style='background:{gcol}'><div class='big'>{'⛔' if GATE.status == 'blocked' else '❔'} "
+                        f"{html.escape(GATE.title)}</div><div class='sub'>{html.escape(GATE.message)}</div></div>", unsafe_allow_html=True)
+            for n_ in GATE.notes:
+                st.caption(n_)
+            st.caption("Change the patient context in the sidebar. Reference labels under the inputs use general "
+                       "clinical cut-offs and are shown for orientation only.")
+        else:
+            col = RED if flag else GREEN
+            verdict = "HIGH RISK — refer" if flag else "Not high risk"
+            sub = ("Probability is above the triage threshold. Refer for clinical assessment." if flag else
+                   "Probability is below the triage threshold. Continue routine antenatal care.")
+            st.markdown(f"<div class='verdict' style='background:{col}'><div class='big'>{'⚠️' if flag else '✅'} {verdict}</div>"
+                        f"<div class='sub'>{sub}</div></div>", unsafe_allow_html=True)
+            st.plotly_chart(gauge(p, thr, flag), config={"displayModeBar": False})
+            if p3:
+                k = int(np.argmax(p3))
+                st.markdown(f"**Risk level (3-class model):** {chip(LABELS3[k] + ' risk', k)} "
+                            + " · ".join(f"{LABELS3[i]} {q:.0%}" for i, q in enumerate(p3)), unsafe_allow_html=True)
+            with st.container(border=True):
+                st.markdown("**Main reasons**")
+                st.markdown("".join(f"<div class='reason'><span class='arrow' style='color:{RED if up else TEAL}'>{'▲' if up else '▼'}</span>"
+                                    f"<span>{t}</span></div>" for up, t in rs), unsafe_allow_html=True)
+                if flag:
+                    icon, _ = PHENO_TEXT[ph_name]
+                    st.markdown(f"<span class='muted'>Risk pattern:</span> **{icon} {ph_name}** — see *Why this result?*", unsafe_allow_html=True)
+            out = [FIELDS[f][5] for f in feats if not (XTR[f].min() <= vals[f] <= XTR[f].max())]
+            if out:
+                st.warning("Outside the range seen in training: " + ", ".join(out) + ". Interpret with extra care.", icon="⚠️")
+            if flag and p < 0.5:
+                st.caption("Flagged although the probability is below 50%: the threshold is set low on purpose so that "
+                           "95% of high-risk women are caught. Missing one costs more than an extra referral.")
+            cfs_cached = st.session_state.get(f"cf|{MODEL}|{vt}", [])
+            st.download_button("⬇️ Download summary (HTML)", report_html(vals, MODEL, p, thr, flag, p3, rs,
+                               ph_name if flag else "not flagged", cfs_cached, CTX, st.session_state.get("lab_flags")),
+                               file_name=f"triage_summary_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html")
+            for n_ in GATE.notes:
+                st.caption("ℹ️ " + n_)
+            lf = st.session_state.get("lab_flags") or []
+            if lf:
+                n_out = sum(f.level >= 2 for f in lf)
+                st.caption(f"🧪 Verified lab report: {len(lf)} tests checked, {n_out} outside the pregnancy range "
+                           "(see the Pregnancy & labs tab).")
+
+# ================================================================ TAB: pregnancy & labs
+with tabs[1]:
+    st.markdown("#### Pregnancy context and blood report")
+    st.caption("Lab values are checked against published pregnancy thresholds. They are not inputs to the triage model "
+               "and do not make a diagnosis.")
+    tri_txt = f"trimester {CTX.trimester}" if CTX.trimester else "trimester unknown"
+    ga_txt = f"{CTX.ga_weeks:.0f} weeks" if CTX.ga_weeks else "not entered"
+    gcol = {"eligible": GREEN, "confirm": AMBER, "blocked": MUTED}[GATE.status]
+    st.markdown(f"{chip(CTX.sex, 0 if CTX.sex == 'Female' else 1)} {chip(CTX.pregnancy, 0 if CTX.pregnancy == 'Pregnant' else 1)} "
+                f"<span class='muted'>Gestational age: {ga_txt} · {tri_txt} · </span>"
+                f"<span class='chip' style='background:{gcol}'>{html.escape(GATE.title)}</span>", unsafe_allow_html=True)
+    st.caption("Change the patient context in the sidebar.")
+
+    up_col, info_col = st.columns([1.1, 1], gap="large")
+    with up_col:
+        st.markdown("**1. Upload the blood report**")
+        rep = st.file_uploader("PDF, text file or photo of the report", type=["pdf", "txt", "png", "jpg", "jpeg"],
+                               key="lab_file")
+        cA, cB = st.columns(2)
+        use_sample = cA.button("Try a sample report", key="lab_sample")
+        if cB.button("Start an empty table", key="lab_empty"):
+            st.session_state["lab_base"] = pd.DataFrame(columns=LAB_COLS)
+            st.session_state.pop("lab_src", None)
+            st.session_state["lab_ver"] = st.session_state.get("lab_ver", 0) + 1
+        src = None
+        if rep is not None and st.session_state.get("lab_src") != (rep.name, rep.size):
+            src = (rep.name, rep.size, extract_text(rep.getvalue(), rep.name))
+        elif use_sample:
+            src = ("sample", 0, (SAMPLE_REPORT, "text"))
+        if src is not None:
+            name, size, (text, how) = src
+            st.session_state["lab_src"] = (name, size)
+            st.session_state["lab_text"] = (text, how)
+            rows = parse_text(text) if how != "none" else []
+            st.session_state["lab_base"] = pd.DataFrame(
+                [{"Test": ANALYTES[r.key].name, "Value": r.value, "Unit": r.unit, "From report": r.line, "Note": r.note}
+                 for r in rows], columns=LAB_COLS)
+            st.session_state["lab_ver"] = st.session_state.get("lab_ver", 0) + 1
+            st.session_state["labs_ok"] = False
+        text, how = st.session_state.get("lab_text", ("", ""))
+        if how == "none":
+            st.warning(text, icon="⚠️")
+        elif text:
+            with st.expander("Text read from the report"):
+                st.text(text[:6000])
+    with info_col:
+        st.markdown("**Tests checked**")
+        st.markdown("<span class='muted'>" + " · ".join(ANALYTES[k].name for k in ORDER) + "</span>",
+                    unsafe_allow_html=True)
+        if not ocr_available():
+            st.caption("Photos and scanned PDFs need the Tesseract OCR engine (optional). Text-based PDFs work without it.")
+
+    st.markdown("**2. Check every value against the report**")
+    st.caption("Correct any value or unit that was read wrongly, delete rows that are not relevant and add missing tests "
+               "with the + row button. Values are only used after you confirm them below.")
+    base = st.session_state.get("lab_base", pd.DataFrame(columns=LAB_COLS))
+    edited = st.data_editor(
+        base, num_rows="dynamic", hide_index=True, width="stretch",
+        key=f"lab_editor_{st.session_state.get('lab_ver', 0)}",
+        column_config={
+            "Test": st.column_config.SelectboxColumn("Test", options=[ANALYTES[k].name for k in ORDER], required=True),
+            "Value": st.column_config.TextColumn("Value", help="Number, or a dipstick grade such as Trace, 1+, 2+"),
+            "Unit": st.column_config.SelectboxColumn("Unit", options=ALL_UNITS),
+            "From report": st.column_config.TextColumn("From report", disabled=True, width="large"),
+            "Note": st.column_config.TextColumn("Note", disabled=True),
+        })
+    rows, problems = [], []
+    for _, r in edited.dropna(subset=["Test"]).iterrows():
+        key = NAME_TO_KEY.get(r["Test"])
+        unit = r.get("Unit") if isinstance(r.get("Unit"), str) else ANALYTES[key].unit
+        if unit not in ANALYTES[key].units:
+            problems.append(f"{r['Test']}: unit '{unit}' does not fit this test (use {', '.join(ANALYTES[key].units)}).")
+            continue
+        rows.append((key, r.get("Value"), unit))
+    for msg in problems:
+        st.error(msg, icon="⛔")
+    ok = st.checkbox("I have checked every value and unit against the original report", key="labs_ok",
+                     disabled=not rows or bool(problems))
+
+    flags = evaluate_all(rows, CTX.trimester, CTX.pregnancy) if (ok and rows and not problems) else []
+    st.session_state["lab_flags"] = flags
+    new_hcg = next((f.value for f in flags if f.key == "hcg"), None)
+    if new_hcg != st.session_state.get("lab_hcg"):
+        st.session_state["lab_hcg"] = new_hcg
+        st.rerun()
+
+    st.markdown("**3. Results**")
+    if not flags:
+        st.info("Results appear here after you confirm the values.", icon="ℹ️")
+    else:
+        vit = {f: float(st.session_state[f"v_{f}"]) for f in ("SystolicBP", "DiastolicBP")}
+        pe = preeclampsia_check(vit["SystolicBP"], vit["DiastolicBP"], CTX.ga_weeks, flags) if CTX.pregnancy == "Pregnant" else None
+        shown = ([pe] if pe else []) + sorted(flags, key=lambda f: -f.level)
+        n_abn = sum(f.level >= 2 for f in shown)
+        a, b_, c_ = st.columns(3)
+        a.metric("Tests checked", len(flags))
+        b_.metric("Outside range", n_abn)
+        c_.metric("Need prompt review", sum(f.level == 3 for f in shown))
+        if CTX.pregnancy == "Pregnant" and not CTX.trimester:
+            st.caption("Gestational age is not entered, so the haemoglobin threshold for trimesters 1 and 3 (11.0 g/dL) is used.")
+        for f in shown:
+            lvl = min(f.level, 2)
+            lab = ("Urgent · " if f.level == 3 else "") + f.label
+            val = f"{f.shown_value} {f.unit}".strip() if f.key != "pe" else f"BP {vit['SystolicBP']:.0f}/{vit['DiastolicBP']:.0f} mmHg"
+            st.markdown(f"<div class='reason'><span style='min-width:190px'><b>{html.escape(f.name)}</b><br>"
+                        f"<span class='muted'>{html.escape(val)}</span></span>"
+                        f"<span style='min-width:170px'>{chip(lab, lvl)}</span><span>{html.escape(f.message)}</span></div>",
+                        unsafe_allow_html=True)
+        used = sorted({f.source for f in shown if f.source})
+        with st.expander("Sources of the thresholds"):
+            for s in used:
+                st.markdown(f"- {SOURCES[s]}")
+        out = pd.DataFrame([{"Test": f.name, "Value": f.shown_value, "Unit": f.unit, "Result": f.label,
+                             "Level": f.level, "Explanation": f.message, "Source": SOURCES.get(f.source, "")} for f in shown])
+        st.download_button("⬇️ Download lab check (CSV)", out.to_csv(index=False), file_name="lab_check.csv", mime="text/csv")
+        st.caption("Thresholds come from international guidelines; the laboratory's own reference range and the clinician's "
+                   "judgement take precedence.")
 
 # ================================================================ TAB 2: why
-with tabs[1]:
-    st.markdown(f"#### Why {'is this woman flagged' if flag else 'is this woman not flagged'}?")
-    st.markdown("".join(f"<div class='reason'><span class='arrow' style='color:{RED if up else TEAL}'>{'▲' if up else '▼'}</span>"
-                        f"<span>{t}</span></div>" for up, t in rs), unsafe_allow_html=True)
-    c1, c2 = st.columns([1.35, 1], gap="large")
-    with c1:
-        st.plotly_chart(bar_explain(sv, vals, feats, "SHAP: how each vital sign moves the risk"), config={"displayModeBar": False})
-        st.caption("Red bars push the risk up, teal bars push it down. Longer bars matter more. "
-                   f"Units: {'log-odds' if MODEL in TREE_MODELS and MODEL not in ('rf', 'dt') else 'probability'}.")
-    with c2:
-        if flag:
-            icon, text = PHENO_TEXT[ph_name]
-            st.markdown(f"<div class='pheno'><div class='muted'>Risk pattern (Task B)</div><div class='name'>{icon} {ph_name}</div>"
-                        f"<div style='margin-top:6px'>{text}</div></div>", unsafe_allow_html=True)
-            fig = go.Figure(go.Pie(labels=["Blood pressure", "Blood glucose"], values=[h_share, g_share], hole=0.62,
-                                   marker_colors=[RED, AMBER], textinfo="percent", textposition="inside", sort=False,
-                                   insidetextfont=dict(color="white", size=14)))
-            fig.update_layout(height=240, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
-                              legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.05))
-            st.plotly_chart(fig, config={"displayModeBar": False})
-            st.caption("Share of the risk-raising explanation coming from blood pressure vs glucose. An explanation of the model, not a diagnosis.")
-        else:
-            st.success("Not flagged, so no risk pattern is assigned.", icon="✅")
-
-    with st.expander("Cross-check with a second explanation method (LIME)"):
-        st.caption("LIME explains the same prediction a different way. If both methods name the same top features, the explanation is more trustworthy.")
-        if st.button("Run LIME cross-check", key="lime_btn"):
-            with st.spinner("Running LIME…"):
-                lw = explain_lime(MODEL, vt)
-            st.session_state[f"lime|{MODEL}|{vt}"] = lw
-        lw = st.session_state.get(f"lime|{MODEL}|{vt}")
-        if lw is not None:
-            from scipy.stats import spearmanr
-            rho = spearmanr(np.abs(sv), np.abs(lw)).correlation
-            t1, t2 = set(np.argsort(-np.abs(sv))[:3]), set(np.argsort(-np.abs(lw))[:3])
-            jac = len(t1 & t2) / len(t1 | t2)
-            a, b_, c_ = st.columns(3)
-            a.metric("Rank agreement (Spearman ρ)", f"{rho:.2f}")
-            b_.metric("Same top-3 features", f"{len(t1 & t2)} of 3")
-            c_.metric("Verdict", "Agree" if jac >= 0.5 else "Partly agree" if jac > 0 else "Disagree")
-            st.plotly_chart(bar_explain(lw, vals, feats, "LIME weights"), config={"displayModeBar": False})
-
-    st.markdown("#### What would bring the risk below the threshold?")
-    if not flag:
-        st.success("Already below the triage threshold.", icon="✅")
+with tabs[2]:
+    if not GATE.can_score:
+        st.info("The explanation is shown only when the maternal triage model applies "
+                "(pregnant patient). " + GATE.message, icon="ℹ️")
     else:
-        st.caption("DiCE searches for the smallest realistic changes (age kept fixed, values kept within clinical ranges). "
-                   "For discussion only, not a treatment plan.")
-        if st.button("🔎 Find options", key="cf_btn"):
-            with st.spinner("Searching for counterfactuals…"):
-                try:
-                    st.session_state[f"cf|{MODEL}|{vt}"] = counterfactuals(MODEL, vt)
-                except Exception as err:
-                    st.error(f"Counterfactual search failed: {err}")
-        cfs = st.session_state.get(f"cf|{MODEL}|{vt}")
-        if cfs is not None:
-            if not cfs:
-                st.warning("No realistic option found within clinical ranges.")
+        st.markdown(f"#### Why {'is this woman flagged' if flag else 'is this woman not flagged'}?")
+        st.markdown("".join(f"<div class='reason'><span class='arrow' style='color:{RED if up else TEAL}'>{'▲' if up else '▼'}</span>"
+                            f"<span>{t}</span></div>" for up, t in rs), unsafe_allow_html=True)
+        c1, c2 = st.columns([1.35, 1], gap="large")
+        with c1:
+            st.plotly_chart(bar_explain(sv, vals, feats, "SHAP: how each vital sign moves the risk"), config={"displayModeBar": False})
+            st.caption("Red bars push the risk up, teal bars push it down. Longer bars matter more. "
+                       f"Units: {'log-odds' if MODEL in TREE_MODELS and MODEL not in ('rf', 'dt') else 'probability'}.")
+        with c2:
+            if flag:
+                icon, text = PHENO_TEXT[ph_name]
+                st.markdown(f"<div class='pheno'><div class='muted'>Risk pattern (Task B)</div><div class='name'>{icon} {ph_name}</div>"
+                            f"<div style='margin-top:6px'>{text}</div></div>", unsafe_allow_html=True)
+                fig = go.Figure(go.Pie(labels=["Blood pressure", "Blood glucose"], values=[h_share, g_share], hole=0.62,
+                                       marker_colors=[RED, AMBER], textinfo="percent", textposition="inside", sort=False,
+                                       insidetextfont=dict(color="white", size=14)))
+                fig.update_layout(height=240, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                                  legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.05))
+                st.plotly_chart(fig, config={"displayModeBar": False})
+                st.caption("Share of the risk-raising explanation coming from blood pressure vs glucose. An explanation of the model, not a diagnosis.")
             else:
-                cols = st.columns(len(cfs))
-                for i, ((c, q), col) in enumerate(zip(cfs, cols)):
-                    changes = [(f, vals[f], c[f]) for f in feats if abs(c[f] - vals[f]) > 0.05]
-                    lines = "".join(f"<div>{FIELDS[f][5]}: <b>{fmt(f, a)}</b> → <b>{fmt(f, b)}</b> "
-                                    f"<span class='muted'>({b - a:+.1f})</span></div>" for f, a, b in changes)
-                    col.markdown(f"<div class='optcard'><div class='muted'>Option {i + 1}</div>{lines}"
-                                 f"<div style='margin-top:8px' class='muted'>New risk</div><div class='risk'>{q:.0%}</div>"
-                                 f"<div class='muted'>was {p:.0%}</div></div>", unsafe_allow_html=True)
+                st.success("Not flagged, so no risk pattern is assigned.", icon="✅")
+
+        with st.expander("Cross-check with a second explanation method (LIME)"):
+            st.caption("LIME explains the same prediction a different way. If both methods name the same top features, the explanation is more trustworthy.")
+            if st.button("Run LIME cross-check", key="lime_btn"):
+                with st.spinner("Running LIME…"):
+                    lw = explain_lime(MODEL, vt)
+                st.session_state[f"lime|{MODEL}|{vt}"] = lw
+            lw = st.session_state.get(f"lime|{MODEL}|{vt}")
+            if lw is not None:
+                from scipy.stats import spearmanr
+                rho = spearmanr(np.abs(sv), np.abs(lw)).correlation
+                t1, t2 = set(np.argsort(-np.abs(sv))[:3]), set(np.argsort(-np.abs(lw))[:3])
+                jac = len(t1 & t2) / len(t1 | t2)
+                a, b_, c_ = st.columns(3)
+                a.metric("Rank agreement (Spearman ρ)", f"{rho:.2f}")
+                b_.metric("Same top-3 features", f"{len(t1 & t2)} of 3")
+                c_.metric("Verdict", "Agree" if jac >= 0.5 else "Partly agree" if jac > 0 else "Disagree")
+                st.plotly_chart(bar_explain(lw, vals, feats, "LIME weights"), config={"displayModeBar": False})
+
+        st.markdown("#### What would bring the risk below the threshold?")
+        if not flag:
+            st.success("Already below the triage threshold.", icon="✅")
+        else:
+            st.caption("DiCE searches for the smallest realistic changes (age kept fixed, values kept within clinical ranges). "
+                       "For discussion only, not a treatment plan.")
+            if st.button("🔎 Find options", key="cf_btn"):
+                with st.spinner("Searching for counterfactuals…"):
+                    try:
+                        st.session_state[f"cf|{MODEL}|{vt}"] = counterfactuals(MODEL, vt)
+                    except Exception as err:
+                        st.error(f"Counterfactual search failed: {err}")
+            cfs = st.session_state.get(f"cf|{MODEL}|{vt}")
+            if cfs is not None:
+                if not cfs:
+                    st.warning("No realistic option found within clinical ranges.")
+                else:
+                    cols = st.columns(len(cfs))
+                    for i, ((c, q), col) in enumerate(zip(cfs, cols)):
+                        changes = [(f, vals[f], c[f]) for f in feats if abs(c[f] - vals[f]) > 0.05]
+                        lines = "".join(f"<div>{FIELDS[f][5]}: <b>{fmt(f, a)}</b> → <b>{fmt(f, b)}</b> "
+                                        f"<span class='muted'>({b - a:+.1f})</span></div>" for f, a, b in changes)
+                        col.markdown(f"<div class='optcard'><div class='muted'>Option {i + 1}</div>{lines}"
+                                     f"<div style='margin-top:8px' class='muted'>New risk</div><div class='risk'>{q:.0%}</div>"
+                                     f"<div class='muted'>was {p:.0%}</div></div>", unsafe_allow_html=True)
 
 # ================================================================ TAB 3: what-if
-with tabs[2]:
-    st.markdown("#### What-if explorer")
-    st.caption("Each curve shows how this woman's high-risk probability changes if one vital sign changes and everything else stays the same. "
-               "The dot is her current value; the dashed line is the triage threshold.")
-    keyf = [f for f in ["SystolicBP", "BS", "DiastolicBP", "BodyTemp", "HeartRate", "Age"] if f in feats]
-    pick = st.multiselect("Vital signs to explore", keyf, default=keyf[:4], format_func=lambda f: FIELDS[f][5])
-    cols = st.columns(2)
-    for i, f in enumerate(pick):
-        grid, probs = ice(MODEL, vt, f)
-        fig = go.Figure()
-        fig.add_hrect(y0=thr, y1=1, fillcolor="rgba(192,57,43,0.06)", line_width=0, layer="below")
-        fig.add_trace(go.Scatter(x=grid, y=probs, mode="lines", line=dict(color=TEAL, width=3),
-                                 hovertemplate=f"{FIELDS[f][5]} %{{x:.1f}} {FIELDS[f][0]}<br>risk %{{y:.0%}}<extra></extra>"))
-        fig.add_hline(y=thr, line_dash="dash", line_color=AXIS, annotation_text="threshold", annotation_position="top left")
-        fig.add_trace(go.Scatter(x=[vals[f]], y=[p], mode="markers", marker=dict(size=13, color=RED if flag else GREEN,
-                                 line=dict(color="white", width=2)), hovertemplate="current<extra></extra>"))
-        fig.update_layout(title=dict(text=f"{FIELDS[f][5]} ({FIELDS[f][0]})", font=dict(size=14)), height=270, showlegend=False,
-                          margin=dict(l=10, r=10, t=40, b=30), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                          yaxis=dict(range=[0, 1], tickformat=".0%", gridcolor="rgba(128,128,128,0.22)"), xaxis=dict(gridcolor="rgba(128,128,128,0.22)"))
-        cols[i % 2].plotly_chart(fig, config={"displayModeBar": False})
+with tabs[3]:
+    if not GATE.can_score:
+        st.info("The what-if explorer is shown only when the maternal triage model applies "
+                "(pregnant patient). " + GATE.message, icon="ℹ️")
+    else:
+        st.markdown("#### What-if explorer")
+        st.caption("Each curve shows how this woman's high-risk probability changes if one vital sign changes and everything else stays the same. "
+                   "The dot is her current value; the dashed line is the triage threshold.")
+        keyf = [f for f in ["SystolicBP", "BS", "DiastolicBP", "BodyTemp", "HeartRate", "Age"] if f in feats]
+        pick = st.multiselect("Vital signs to explore", keyf, default=keyf[:4], format_func=lambda f: FIELDS[f][5])
+        cols = st.columns(2)
+        for i, f in enumerate(pick):
+            grid, probs = ice(MODEL, vt, f)
+            fig = go.Figure()
+            fig.add_hrect(y0=thr, y1=1, fillcolor="rgba(192,57,43,0.06)", line_width=0, layer="below")
+            fig.add_trace(go.Scatter(x=grid, y=probs, mode="lines", line=dict(color=TEAL, width=3),
+                                     hovertemplate=f"{FIELDS[f][5]} %{{x:.1f}} {FIELDS[f][0]}<br>risk %{{y:.0%}}<extra></extra>"))
+            fig.add_hline(y=thr, line_dash="dash", line_color=AXIS, annotation_text="threshold", annotation_position="top left")
+            fig.add_trace(go.Scatter(x=[vals[f]], y=[p], mode="markers", marker=dict(size=13, color=RED if flag else GREEN,
+                                     line=dict(color="white", width=2)), hovertemplate="current<extra></extra>"))
+            fig.update_layout(title=dict(text=f"{FIELDS[f][5]} ({FIELDS[f][0]})", font=dict(size=14)), height=270, showlegend=False,
+                              margin=dict(l=10, r=10, t=40, b=30), plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                              yaxis=dict(range=[0, 1], tickformat=".0%", gridcolor="rgba(128,128,128,0.22)"), xaxis=dict(gridcolor="rgba(128,128,128,0.22)"))
+            cols[i % 2].plotly_chart(fig, config={"displayModeBar": False})
 
 # ================================================================ TAB 4: models & green AI
-with tabs[3]:
+with tabs[4]:
     st.markdown("#### Do the other models agree?")
     rows = []
     for m in AVAILABLE:
@@ -587,9 +773,10 @@ with tabs[3]:
         st.info("Run step 04 (python scripts/04_green.py) to show the Green AI comparison.")
 
 # ================================================================ TAB 5: batch
-with tabs[4]:
+with tabs[5]:
     st.markdown("#### Screen many women at once")
-    st.caption(f"Upload a CSV with the columns {', '.join(feats)} (one row per woman). The selected model scores every row.")
+    st.caption(f"Upload a CSV with the columns {', '.join(feats)} (one row per woman). The selected model scores every row. "
+               "Add an optional column **Pregnant** (yes/no) to skip anyone not recorded as pregnant.")
     tmpl = pd.DataFrame([PRESETS[k] for k in PRESETS])[feats]
     st.download_button("⬇️ Download a template CSV", tmpl.to_csv(index=False), file_name="triage_template.csv", mime="text/csv")
     up = st.file_uploader("Upload CSV", type=["csv"])
@@ -612,26 +799,39 @@ with tabs[4]:
             res = X.copy()
             res["High-risk probability"] = pr * 100
             res["Triage"] = np.where(pr >= b2["threshold"], "HIGH RISK: refer", "Not high risk")
+            preg_col = low.get("pregnant") or low.get("pregnancy")
+            if preg_col:  # optional column: only women recorded as pregnant are scored
+                is_preg = (data[preg_col].astype(str).str.strip().str.lower()
+                           .isin(["yes", "y", "1", "true", "pregnant"]).head(len(X)).values)
+                pr = np.where(is_preg, pr, np.nan)
+                res["High-risk probability"] = pr * 100
+                res.loc[~is_preg, "Triage"] = "Not scored: not recorded as pregnant"
             if MODEL in TREE_MODELS:
                 with st.spinner("Explaining each flagged woman…"):
                     svb, _ = shap_values(b2["pipe"], MODEL, XTR, X, class_idx=1)
                     res["Risk pattern"] = [phenotype(np.asarray(svb)[i], feats)[0] if pr[i] >= b2["threshold"] else "–" for i in range(len(X))]
             a, b_, c_ = st.columns(3)
             a.metric("Women screened", len(res))
-            b_.metric("Flagged for referral", int((pr >= b2["threshold"]).sum()))
-            c_.metric("Referral rate", f"{(pr >= b2['threshold']).mean():.0%}")
+            b_.metric("Flagged for referral", int(np.nansum(pr >= b2["threshold"])))
+            scored = pr[~np.isnan(pr)]
+            c_.metric("Referral rate", f"{(scored >= b2['threshold']).mean():.0%}" if len(scored) else "–")
             st.dataframe(res.sort_values("High-risk probability", ascending=False), hide_index=True,
                          column_config={"High-risk probability": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100)})
             st.download_button("⬇️ Download results CSV", res.to_csv(index=False), file_name="triage_results.csv", mime="text/csv")
 
 # ================================================================ TAB 6: about
-with tabs[5]:
+with tabs[6]:
     c1, c2 = st.columns([1.2, 1], gap="large")
     with c1:
         st.markdown("#### About this prototype")
         st.markdown(
             "This app is the prototype of the project **Green Explainable AI for Maternal High-Risk Triage with Carbon-Aware Model Selection** "
             "(23AI2014, Karunya Institute of Technology and Sciences).\n\n"
+            "- **Pregnancy-aware:** the patient context (sex, pregnancy status, gestational age) is checked first, and "
+            "the maternal model is only used for women recorded as pregnant.\n"
+            "- **Blood report:** an uploaded report is read, every value is confirmed by the user, and pregnancy-relevant "
+            "tests are compared with trimester-specific thresholds from WHO, ACOG, ATA and ADA guidance. These checks are "
+            "informational and are not model inputs.\n"
             "- **Triage:** flags women who need referral from six routine vital signs, with a threshold tuned for 95% sensitivity.\n"
             "- **Leakage-free:** models are trained and evaluated with 5×5 repeated nested cross-validation on de-duplicated data.\n"
             "- **Explainable:** SHAP explains every prediction, LIME cross-checks it, and DiCE shows realistic changes that would lower the risk.\n"

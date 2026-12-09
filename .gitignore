@@ -18,3 +18,5 @@ inspect.txt
 *.zip
 *.log
 __pycache__/
+
+results_check.txt

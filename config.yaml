@@ -76,10 +76,10 @@ energy:
   # against a citable source (e.g. Ember / IEA, same year) before quoting it in the paper.
   grid_intensity:
     india_paper: 820
-    india_ember: 713
-    world_avg: 480
-    eu_avg: 250
-    france: 56
+    india_ember: 713   # Ember India electricity data (2023)
+    world_avg: 480   # Ember, Global Electricity Review 2024 (2023 data)
+    eu_avg: 242   # Ember, European Electricity Review 2024 (2023 data)
+    france: 56   # Ember (2023 data)
   primary_grid: india_paper
   deployment_screenings_per_year: 1000000   # lifecycle-EEI scenario
 

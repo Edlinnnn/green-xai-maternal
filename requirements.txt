@@ -25,3 +25,8 @@ joblib>=1.4
 tabulate>=0.9
 ucimlrepo>=0.0.7
 plotly>=5.20
+# Screening app (app.py)
+streamlit>=1.46
+pypdf>=4.0
+pytest>=8.0          # tests/ for the app modules
+# Optional OCR for photos/scans: pytesseract, pypdfium2 + the Tesseract engine (see README section 8)

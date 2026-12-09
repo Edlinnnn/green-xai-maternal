@@ -136,7 +136,11 @@ A full `--fast` run of all steps on the synthetic data takes about 8 minutes.
 ```
 config.yaml           all settings (edit this, not the code)
 run_all.py            runs steps 01–11
-gxai/                 library: data, models, nested CV, energy, metrics, explain, plots
+gxai/                 library: data, models, nested CV, energy, metrics, explain, plots,
+                      context (pregnancy gate), labs (pregnancy thresholds), report_extract (report reading)
+app.py                Streamlit screening app (section 8)
+tests/                pytest tests for the app's pregnancy and lab modules
+samples/              synthetic blood report for trying the app
 scripts/00–11         one script per analysis step
 data/raw, data/external, data/processed
 results/  figures/  models/  tables/      created on the first run
@@ -149,3 +153,34 @@ results/  figures/  models/  tables/      created on the first run
 - Liang, Q. et al. (2024). Data from: Genetic susceptibility, Mendelian randomization and nomogram model construction of gestational diabetes mellitus. Dryad. doi:10.5061/dryad.rv15dv4g6
 
 Read each dataset's licence and terms on its landing page before publishing.
+
+## 8. Screening app: pregnancy context and blood-report checks
+`app.py` (Streamlit) adds a pregnancy-aware layer on top of the triage model.
+
+**Patient context (sidebar).** Sex, pregnancy status and gestational age are entered first. The triage model,
+its explanations and the what-if explorer are shown only for people recorded as **pregnant**, because the model was
+trained only on pregnant women. Male, not-pregnant and unknown-status records get an explanation instead of a risk.
+Gestational age gives the trimester used by the lab checks (ACOG convention: <14, 14–27, ≥28 weeks).
+
+**Pregnancy & labs tab.** Upload a blood report (text-based PDF, TXT, or a photo/scan if OCR is installed):
+1. Known tests are read from the report (`gxai/report_extract.py`).
+2. The values appear in an editable table; the user corrects them and ticks *"I have checked every value…"*.
+   Nothing is used before this confirmation.
+3. Each value is compared with published pregnancy thresholds (`gxai/labs.py`): haemoglobin (WHO 2024,
+   trimester-specific), ferritin (WHO 2020), folate (WHO 2015), vitamin B12, TSH (ATA 2017), HbA1c (ADA),
+   platelets and urine protein (ACOG), and beta-hCG (consistency with the recorded pregnancy status).
+   Raised blood pressure after 20 weeks is combined with urine protein and platelets to show features of pre-eclampsia.
+
+The lab checks are informational. They are **not** model inputs and they do not change the triage result.
+Batch screening accepts an optional `Pregnant` column (yes/no); other rows are not scored.
+
+```
+pip install streamlit plotly pypdf            # pypdf reads text-based PDF reports
+streamlit run app.py
+python -m pytest tests -q                      # 51 tests for the context gate, lab rules and extraction
+```
+`samples/sample_blood_report.pdf` is a synthetic report (invented values) for trying the upload.
+
+**Optional OCR for photos and scanned PDFs:** install Tesseract (Windows installer from the UB Mannheim build,
+then add `C:\Program Files\Tesseract-OCR` to PATH) and `pip install pytesseract pypdfium2`. Without it, text-based
+PDFs still work and values can be typed into the table.
