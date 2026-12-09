@@ -1,0 +1,13 @@
+{
+  "title": "Green Explainable AI for Maternal High-Risk Triage: code for leakage-free evaluation, carbon-aware model selection and risk phenotyping",
+  "upload_type": "software",
+  "description": "Source code for the manuscript 'Green Explainable AI for Maternal High-Risk Triage: Leakage-Free Evaluation, Carbon-Aware Model Selection and Risk Phenotyping'. Includes the data audit, repeated nested cross-validation pipeline, CodeCarbon lifecycle energy measurement, SHAP/LIME/DiCE explanations, risk phenotyping, fairness and robustness analyses, external validation and figure generation.",
+  "creators": [
+    {
+      "name": "Tribhosha, Edlin G",
+      "affiliation": "Karunya Institute of Technology and Sciences"
+    }
+  ],
+  "license": "MIT",
+  "keywords": ["maternal health", "explainable AI", "green AI", "data leakage", "carbon footprint", "XGBoost", "SHAP"]
+}
