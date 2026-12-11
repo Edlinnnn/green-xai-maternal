@@ -122,3 +122,27 @@ def test_unit_guess_flags_uncertainty():
     assert guess_unit("hb", 105, "") == ("g/L", "unit guessed from value")
     assert guess_unit("platelets", 1.8, "") == ("lakh/cumm", "unit guessed from value")
     assert "please check" in guess_unit("b12", 300, "")[1]
+
+
+# ---------------------------------------------------------------- extraction v2 (table layouts, OCR errors)
+def test_value_on_following_lines_is_found():
+    rows = {r.key: r for r in parse_text("Test\nResult\nUnit\nTSH\n8.63\nmIU/L\nUPCR\n0.25\nmg/mg")}
+    assert rows["tsh"].value == "8.63" and rows["tsh"].unit == "mIU/L"
+    assert rows["upcr"].value == "0.25"
+
+
+@pytest.mark.parametrize("line,key,unit", [
+    ("AIC 5.1% (Ref: 4.0 - 5.6)", "hba1c", "%"),
+    ("TotalhCG 69,742 mlU/mL", "hcg", "mIU/mL"),
+    ("Platelet Count : 346 x1043/uL", "platelets", "x10^3/µL"),
+    ("TSH (Ultrasensitive) : 5.64 ulU/mL", "tsh", "µIU/mL"),
+    ("Glycated Haemoglobin (HbA1c) : 46 mmol/mo!", "hba1c", "mmol/mol"),
+])
+def test_common_ocr_errors_are_tolerated(line, key, unit):
+    rows = {r.key: r for r in parse_text(line)}
+    assert key in rows and rows[key].unit == unit
+
+
+def test_implausible_value_is_flagged():
+    r = parse_text("Hemoglobin 73 g/dL")[0]
+    assert "plausible" in r.note
