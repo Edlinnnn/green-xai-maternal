@@ -1,0 +1,27 @@
+\documentclass[10pt,border=2pt]{standalone}
+\usepackage[scaled]{helvet}\usepackage[T1]{fontenc}\renewcommand{\familydefault}{\sfdefault}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\begin{document}\hyphenpenalty=10000\exhyphenpenalty=10000
+\begin{tikzpicture}[font=\footnotesize,x=44mm,y=19mm,
+  box/.style={draw=#1!70!black,fill=#1!10,rounded corners=2pt,align=center,minimum height=12mm,text width=35mm,inner sep=2pt,line width=0.5pt},
+  arr/.style={-{Stealth[length=2mm]},line width=0.7pt,draw=black!70},
+  lab/.style={fill=white,inner sep=1pt}]
+\node[box=gray]   (entry) at (0,0)  {\textbf{Context entry}\\sex, pregnancy status,\\gestational age};
+\node[box=blue]   (gate)  at (1,0)  {\textbf{(1) Context gate}\\eligible / blocked / confirm,\\trimester, hCG notes};
+\node[box=green]  (model) at (2,0)  {\textbf{Triage model}\\run only if eligible};
+\node[box=blue]   (rules) at (1,-1.15) {\textbf{(2) Laboratory rules}\\trimester-specific,\\guideline-cited};
+\node[box=gray]   (out)   at (2,-1.15) {\textbf{Output}\\laboratory flags + sources,\\blood pressure check,\\risk level (if eligible)};
+\node[box=blue]   (ext)   at (0,-2.3) {\textbf{(3) Extraction}\\PDF text or OCR};
+\node[box=orange] (parse) at (1,-2.3) {\textbf{Parse and check}\\names, units,\\plausibility};
+\node[align=center,font=\footnotesize] (rep) at (0,-1.3) {\textbf{Blood report}};
+\draw[arr] (entry)--(gate);
+\draw[arr] (gate)--(model);
+\draw[arr] (gate)--node[lab,right=1pt]{trimester}(rules);
+\draw[arr] (rules)--(out);
+\draw[arr] (model)--(out);
+\draw[arr] (rep)--(ext);
+\draw[arr] (ext)--(parse);
+\draw[arr] (parse)--node[lab,right=1pt]{user verifies}(rules);
+\end{tikzpicture}
+\end{document}
